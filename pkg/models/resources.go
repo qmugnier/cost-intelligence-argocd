@@ -402,6 +402,13 @@ func (rs ManagedResources) OwnsControllerAmong(namespace, controller string, lab
 	return !peers.ownsControllerByName(namespace, controller, true) && !peers.OwnsPodLabeled(namespace, "", "", "", labels)
 }
 
+// OwnsControllerUnknownPeers is OwnsControllerAmong when the other applications of the namespace can't
+// be listed: an allocation is owned only by the name of a workload among the resources, as a label match
+// or another kind of resource of that name could be one a peer owns.
+func (rs ManagedResources) OwnsControllerUnknownPeers(namespace, controller string) bool {
+	return rs.ownsControllerByName(namespace, controller, true)
+}
+
 // ownsControllerByName is OwnsController without the labels, and with workloadsOnly only for the
 // resources that are workloads.
 func (rs ManagedResources) ownsControllerByName(namespace, controller string, workloadsOnly bool) bool {
@@ -459,6 +466,13 @@ func (rs ManagedResources) OwnsPodAmong(namespace, controllerKind, controller, p
 	}
 	// Kubecost reports a controller's name but not its kind: a peer then owns the pod by that name.
 	return controllerKind != "" || !peers.ownsControllerByName(namespace, controller, true)
+}
+
+// OwnsPodUnknownPeers is OwnsPodAmong when the other applications of the namespace can't be listed: a pod
+// is owned only by its controller or its name, as a label match could be a pod another application owns.
+func (rs ManagedResources) OwnsPodUnknownPeers(namespace, controllerKind, controller, pod string) bool {
+	_, ok := rs.OwnerOf(namespace, controllerKind, controller, pod)
+	return ok
 }
 
 // OwnerOfLabeled is OwnerOf, then, for a pod no resource owns by its controller or its name, by its

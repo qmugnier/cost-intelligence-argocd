@@ -1379,7 +1379,7 @@ func TestOwnedControllers_KubecostReportsNoControllerKind(t *testing.T) {
 	}}}
 	resources := models.ManagedResources{{Kind: "Deployment", Name: "argo-rollouts", Namespace: "argo-rollouts"}}
 
-	owned := ownedControllers(resp, "argo-rollouts", resources, nil)
+	owned := ownedControllers(resp, "argo-rollouts", resources, nil, false)
 
 	require.Len(t, owned.Data, 1)
 	assert.Equal(t, []string{"argo-rollouts"}, slices.Collect(maps.Keys(owned.Data[0])), "only the application's controller, not the idle entry or its neighbour")
@@ -1393,7 +1393,7 @@ func TestOwnedControllers_KeepsMatchingByKindWhenTheBackendReportsIt(t *testing.
 	}}}
 	resources := models.ManagedResources{{Kind: "Deployment", Name: "web", Namespace: "shop"}}
 
-	owned := ownedControllers(resp, "shop", resources, nil)
+	owned := ownedControllers(resp, "shop", resources, nil, false)
 
 	assert.Empty(t, owned.Data[0], "a StatefulSet named like the Deployment is not its")
 }
@@ -1413,7 +1413,7 @@ func TestOwnedDailyPods_FollowTheRulesOfTheCurrentCost(t *testing.T) {
 	resp := AllocationResponse{Data: []map[string]AllocationData{day}}
 
 	keys := func(sole bool) []string {
-		return slices.Sorted(maps.Keys(ownedDailyPods(resp, "kc", resources.PodOwners(), nil, sole).Data[0]))
+		return slices.Sorted(maps.Keys(ownedDailyPods(resp, "kc", resources.PodOwners(), nil, false, sole).Data[0]))
 	}
 	if got, want := keys(false), []string{"keycloak-database-1", "keycloak-x-pf-keycloakx-0"}; !slices.Equal(got, want) {
 		t.Fatalf("with several applications kept %v, want %v", got, want)
@@ -1441,7 +1441,7 @@ func TestOwnedDailyPods_NeverTakeAPodAPeerOwns(t *testing.T) {
 	}
 	resp := AllocationResponse{Data: []map[string]AllocationData{day}}
 	keys := func(own, peers models.ManagedResources) []string {
-		return slices.Sorted(maps.Keys(ownedDailyPods(resp, "shop", own, peers, false).Data[0]))
+		return slices.Sorted(maps.Keys(ownedDailyPods(resp, "shop", own, peers, false, false).Data[0]))
 	}
 
 	if got, want := keys(routes, nil), []string{"gen-0", "web-1"}; !slices.Equal(got, want) {
@@ -1452,6 +1452,31 @@ func TestOwnedDailyPods_NeverTakeAPodAPeerOwns(t *testing.T) {
 	}
 	if got, want := keys(web, routes), []string{"web-1"}; !slices.Equal(got, want) {
 		t.Fatalf("the Deployment's application kept %v, want %v", got, want)
+	}
+}
+
+func TestOwnedDailyPods_WithoutKnowingTheNeighboursNoLabelClaimsAPod(t *testing.T) {
+	routes := models.ManagedResources{
+		{Kind: "HTTPRoute", Namespace: "shop", Name: "web"},
+		{Kind: "ScaledObject", Namespace: "shop", Name: "gen"},
+	}
+	web := models.ManagedResources{{Kind: "Deployment", Namespace: "shop", Name: "web"}}
+	pod := func(name, controller, app string) AllocationData {
+		return AllocationData{Properties: AllocationProperties{Namespace: "shop", Pod: name, Controller: controller, Labels: map[string]string{"app": app}}, CPUCost: 1}
+	}
+	resp := AllocationResponse{Data: []map[string]AllocationData{{
+		"web-1": pod("web-1", "web", "web"),
+		"gen-0": pod("gen-0", "chi-gen-0", "gen"),
+	}}}
+	keys := func(own models.ManagedResources) []string {
+		return slices.Sorted(maps.Keys(ownedDailyPods(resp, "shop", own, nil, true, false).Data[0]))
+	}
+
+	if got := keys(routes); len(got) != 0 {
+		t.Fatalf("with unknown neighbours the route kept %v: no label, and no HTTPRoute called like a Deployment, claims a pod", got)
+	}
+	if got, want := keys(web), []string{"web-1"}; !slices.Equal(got, want) {
+		t.Fatalf("a Deployment still owns its pod: kept %v, want %v", got, want)
 	}
 }
 

@@ -515,6 +515,23 @@ func WithPeers(ctx context.Context, peers models.ManagedResources) context.Conte
 	return context.WithValue(ctx, peersKey{}, peers)
 }
 
+type peersUnknownKey struct{}
+
+// WithPeersUnknown tells the queries made with the returned context that the other applications of the
+// namespace couldn't be listed, so that no owner label claims a pod of a daily series, as for the
+// current cost (PodAllocations.PeersUnknown).
+func WithPeersUnknown(ctx context.Context, unknown bool) context.Context {
+	if !unknown {
+		return ctx
+	}
+	return context.WithValue(ctx, peersUnknownKey{}, true)
+}
+
+func peersUnknownOf(ctx context.Context) bool {
+	unknown, _ := ctx.Value(peersUnknownKey{}).(bool)
+	return unknown
+}
+
 func peersOf(ctx context.Context) models.ManagedResources {
 	peers, _ := ctx.Value(peersKey{}).(models.ManagedResources)
 	return peers
@@ -801,11 +818,18 @@ type PodAllocations struct {
 	// peers are the pod-owning resources of the other applications deploying to the namespace, which
 	// keep a pod from being claimed by an owner label as well (models.ManagedResources.OwnsPodAmong).
 	peers models.ManagedResources
+	// peersUnknown is set when the other applications of the namespace couldn't be listed: an owner label
+	// then claims no pod, as one of them may own it.
+	peersUnknown bool
 }
 
 // Peers sets the resources of the other applications deploying to the namespace. It is set before
 // each application is measured, as it differs from one application to the next.
 func (p *PodAllocations) Peers(peers models.ManagedResources) { p.peers = peers }
+
+// PeersUnknown tells the measurement that the other applications of the namespace couldn't be listed,
+// so that no owner label claims a pod (models.ManagedResources.OwnsPodUnknownPeers).
+func (p *PodAllocations) PeersUnknown(unknown bool) { p.peersUnknown = unknown }
 
 // SoleApplication tells the measurement whether one application is the only one deploying to the
 // namespace, so that it owns the volumes no pod mounts. Call it before measuring an application.
@@ -1146,7 +1170,7 @@ func (p *PodAllocations) HourlyCostOf(resources models.ManagedResources) HourlyC
 // that deploys it. A claim is matched by its name and, when the provider reports it, its namespace, and
 // only when no other claim in the cluster has that name: a name that repeats could be any of them.
 func (p *PodAllocations) owned(resources models.ManagedResources) AllocationResponse {
-	owned := ownedAllocations(p.resp, p.namespace, resources.PodOwners(), p.peers, p.soleApplication)
+	owned := ownedAllocations(p.resp, p.namespace, resources.PodOwners(), p.peers, p.peersUnknown, p.soleApplication)
 	claims := resources.Claims(p.namespace)
 	var cost float64
 	if !p.soleApplication {
@@ -1191,11 +1215,21 @@ func (p *PodAllocations) owned(resources models.ManagedResources) AllocationResp
 	return owned
 }
 
+// ownsPod is whether the resources own the pod of an allocation, by its controller or by a label no peer
+// claims, or, with peersUnknown, by its controller alone.
+func ownsPod(resources, peers models.ManagedResources, peersUnknown bool, namespace string, props AllocationProperties, pod string) bool {
+	if peersUnknown {
+		return resources.OwnsPodUnknownPeers(namespace, props.ControllerKind, props.Controller, pod)
+	}
+	return resources.OwnsPodAmong(namespace, props.ControllerKind, props.Controller, pod, props.Labels, peers)
+}
+
 // ownedAllocations keeps the pod allocations the resources own, by their controllers and by the owner
-// labels of their pods (unless a peer, another application of the namespace, owns them too), dropping
+// labels of their pods (unless a peer, another application of the namespace, owns them too, or, with
+// peersUnknown, whatever the other applications own), dropping
 // OpenCost's virtual entries. The namespace's only application (sole) also owns its pods without a
 // controller that carry an unowned pod label: with several applications each would claim them.
-func ownedAllocations(resp AllocationResponse, namespace string, resources, peers models.ManagedResources, sole bool) AllocationResponse {
+func ownedAllocations(resp AllocationResponse, namespace string, resources, peers models.ManagedResources, peersUnknown, sole bool) AllocationResponse {
 	owned := AllocationResponse{Code: resp.Code, Data: make([]map[string]AllocationData, 0, len(resp.Data)), windowStart: resp.windowStart, windowEnd: resp.windowEnd}
 	for _, allocations := range resp.Data {
 		kept := make(map[string]AllocationData)
@@ -1211,7 +1245,7 @@ func ownedAllocations(resp AllocationResponse, namespace string, resources, peer
 			if ns == "" {
 				ns = namespace
 			}
-			if resources.OwnsPodAmong(ns, alloc.Properties.ControllerKind, alloc.Properties.Controller, pod, alloc.Properties.Labels, peers) ||
+			if ownsPod(resources, peers, peersUnknown, ns, alloc.Properties, pod) ||
 				sole && resources.OwnsUnownedPod(ns, alloc.Properties.ControllerKind, alloc.Properties.Controller, alloc.Properties.Labels) {
 				kept[key] = alloc
 			}
@@ -1977,16 +2011,16 @@ func (c *Client) dailyTimeSeries(
 
 	switch {
 	case resources != nil && aggregate == "pod":
-		result = ownedDailyPods(result, namespace, resources.PodOwners(), peersOf(ctx), soleOf(ctx))
+		result = ownedDailyPods(result, namespace, resources.PodOwners(), peersOf(ctx), peersUnknownOf(ctx), soleOf(ctx))
 	case resources != nil:
-		result = ownedControllers(result, namespace, resources, peersOf(ctx))
+		result = ownedControllers(result, namespace, resources, peersOf(ctx), peersUnknownOf(ctx))
 	}
 	return parseDailyTimeSeries(result), nil
 }
 
 // ownedControllers keeps the controller allocations the resources own. A day on which none of them
 // ran is left with no entries, and the series skips it.
-func ownedControllers(resp AllocationResponse, namespace string, resources, peers models.ManagedResources) AllocationResponse {
+func ownedControllers(resp AllocationResponse, namespace string, resources, peers models.ManagedResources, peersUnknown bool) AllocationResponse {
 	owned := AllocationResponse{Code: resp.Code, Data: make([]map[string]AllocationData, 0, len(resp.Data))}
 	for _, allocations := range resp.Data {
 		kept := make(map[string]AllocationData)
@@ -1999,11 +2033,14 @@ func ownedControllers(resp AllocationResponse, namespace string, resources, peer
 				ns = namespace
 			}
 			// Kubecost reports the controller's name but not its kind.
-			owns := false
-			if alloc.Properties.ControllerKind == "" {
+			var owns bool
+			switch {
+			case alloc.Properties.ControllerKind == "" && peersUnknown:
+				owns = resources.OwnsControllerUnknownPeers(ns, alloc.Properties.Controller)
+			case alloc.Properties.ControllerKind == "":
 				owns = resources.OwnsControllerAmong(ns, alloc.Properties.Controller, alloc.Properties.Labels, peers)
-			} else {
-				owns = resources.OwnsPodAmong(ns, alloc.Properties.ControllerKind, alloc.Properties.Controller, "", alloc.Properties.Labels, peers)
+			default:
+				owns = ownsPod(resources, peers, peersUnknown, ns, alloc.Properties, "")
 			}
 			if owns {
 				kept[key] = alloc
@@ -2018,8 +2055,8 @@ func ownedControllers(resp AllocationResponse, namespace string, resources, peer
 // application's current cost (ownedAllocations), so that the two agree. Kubecost reports a controller
 // without its kind, so a pod is also matched by its controller's name. The namespace's only
 // application (sole) also owns the volumes no pod mounts.
-func ownedDailyPods(resp AllocationResponse, namespace string, resources, peers models.ManagedResources, sole bool) AllocationResponse {
-	owned := ownedAllocations(resp, namespace, resources, peers, sole)
+func ownedDailyPods(resp AllocationResponse, namespace string, resources, peers models.ManagedResources, peersUnknown, sole bool) AllocationResponse {
+	owned := ownedAllocations(resp, namespace, resources, peers, peersUnknown, sole)
 	for i, allocations := range resp.Data {
 		for key, alloc := range allocations {
 			if _, ok := owned.Data[i][key]; ok || isVirtualAllocation(key) {
@@ -2030,7 +2067,8 @@ func ownedDailyPods(resp AllocationResponse, namespace string, resources, peers 
 				ns = namespace
 			}
 			byName := alloc.Properties.ControllerKind == "" && alloc.Properties.Controller != "" &&
-				resources.OwnsControllerAmong(ns, alloc.Properties.Controller, alloc.Properties.Labels, peers)
+				(peersUnknown && resources.OwnsControllerUnknownPeers(ns, alloc.Properties.Controller) ||
+					!peersUnknown && resources.OwnsControllerAmong(ns, alloc.Properties.Controller, alloc.Properties.Labels, peers))
 			if byName || sole && isUnmountedEntry(alloc, namespace) {
 				owned.Data[i][key] = alloc
 			}
